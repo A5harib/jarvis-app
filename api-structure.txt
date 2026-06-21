@@ -1,0 +1,44 @@
+# Jarvis Notification API Payload Structure
+
+The Jarvis mobile application transmits intercepted notifications to the following endpoint:
+POST https://jarvis-web-rust.vercel.app/api/notifications
+
+## Payload Format
+
+Every time a notification is read and the integration is enabled, the app makes an HTTP POST request with a JSON content type (`application/json`).
+
+The structure of the JSON payload is defined below:
+
+```json
+{
+  "userId": "string",     // The user's ID copied from the Jarvis Web dashboard
+  "app": "string",        // The package name or app name (e.g. "com.whatsapp" or "WhatsApp")
+  "title": "string",      // The notification main heading (e.g., sender name or email subject)
+  "text": "string",       // The notification body or description (e.g., actual message text)
+  "timestamp": 1234567890 // Unix timestamp in milliseconds when the notification was received
+}
+```
+
+### Example Payload (WhatsApp Message)
+
+```json
+{
+  "userId": "usr_78x92a54b",
+  "app": "com.whatsapp",
+  "title": "Elon Musk",
+  "text": "Let's connect this notification system directly to our main model.",
+  "timestamp": 1781840694300
+}
+```
+
+### Example Payload (Gmail Email)
+
+```json
+{
+  "userId": "usr_78x92a54b",
+  "app": "com.google.android.gm",
+  "title": "Sam Altman (Google Workspace)",
+  "text": "Meeting scheduled for next Tuesday to review the Jarvis architecture details.",
+  "timestamp": 1781840712000
+}
+```

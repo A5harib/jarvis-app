@@ -1,17 +1,22 @@
 {
   "expo": {
-    "name": "jarvis",
+    "name": "Jarvis",
     "slug": "jarvis",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
+    "backgroundColor": "#FAF8F8",
     "ios": {
       "supportsTablet": true
     },
     "android": {
+      "package": "com.jarvis.notifications",
+      "permissions": [
+        "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+      ],
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#FAF8F8",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
@@ -19,6 +24,15 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "./plugins/withAndroidNotificationListener",
+      "expo-asset"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "329d56e2-772c-46d6-8849-a7167c0cbe6a"
+      }
     }
   }
 }
