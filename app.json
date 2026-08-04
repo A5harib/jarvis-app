@@ -13,6 +13,7 @@
     "android": {
       "package": "com.jarvis.notifications",
       "versionCode": 1,
+      "allowBackup": false,
       "permissions": [
         "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE",
         "android.permission.INTERNET"
