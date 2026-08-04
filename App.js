@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   StyleSheet,
   Text,
@@ -13,9 +13,11 @@ import {
   Animated,
   Easing,
   Platform,
-  DeviceEventEmitter,
   ActivityIndicator,
+  Alert,
   AppState,
+  RefreshControl,
+  FlatList,
   Dimensions
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
@@ -24,19 +26,14 @@ import {
   Settings as SettingsIcon,
   Shield,
   Activity,
-  Cpu,
-  Layers,
   Database,
   ArrowRight,
   Sparkles,
-  RefreshCw,
   Trash2,
   Lock,
   ExternalLink,
-  MessageSquare,
   AlertCircle,
   X,
-  Plus,
   Check,
   ChevronRight,
   FileText
@@ -44,6 +41,7 @@ import {
 import { useFonts, Syne_400Regular, Syne_700Bold, Syne_800ExtraBold } from '@expo-google-fonts/syne';
 import { PlusJakartaSans_400Regular, PlusJakartaSans_600SemiBold, PlusJakartaSans_700Bold } from '@expo-google-fonts/plus-jakarta-sans';
 import RNAndroidNotificationListener from 'react-native-android-notification-listener';
+import { saveAndForward, readHistory, ENABLED_KEY, USER_ID_KEY, HISTORY_KEY } from './notificationStore';
 
 const { width } = Dimensions.get('window');
 const isAndroid = Platform.OS === 'android';
@@ -110,7 +108,8 @@ export default function App() {
   const [userId, setUserId] = useState('');
   const [notifications, setNotifications] = useState([]);
   const [isPermissionGranted, setIsPermissionGranted] = useState(false);
-  const [appState, setAppState] = useState(AppState.currentState);
+  const [refreshing, setRefreshing] = useState(false);
+  const [expandedKey, setExpandedKey] = useState(null);
 
   // Modal displays
   const [showSettings, setShowSettings] = useState(false);
@@ -130,7 +129,7 @@ export default function App() {
   const pulseAnim2 = useRef(new Animated.Value(0)).current;
 
   // Check Android Permission
-  const checkAndroidPermission = async () => {
+  const checkAndroidPermission = useCallback(async () => {
     if (hasNativeModule) {
       try {
         const status = await RNAndroidNotificationListener.getPermissionStatus();
@@ -141,10 +140,10 @@ export default function App() {
       }
     }
     return false;
-  };
+  }, []);
 
   // Request Android Permission
-  const requestAndroidPermission = async () => {
+  const requestAndroidPermission = useCallback(async () => {
     if (hasNativeModule) {
       try {
         await RNAndroidNotificationListener.requestPermission();
@@ -152,16 +151,28 @@ export default function App() {
         console.warn('Native permission request error:', e);
       }
     } else {
-      alert('Notification Interceptor is only available on native Android devices.');
+      Alert.alert('Unavailable', 'Notification Interceptor is only available on native Android devices.');
     }
-  };
+  }, []);
+
+  // The headless listener runs in a separate JS context and cannot notify this one,
+  // so the feed is refreshed by re-reading storage on mount, on foreground, and on pull.
+  const refreshHistory = useCallback(async () => {
+    setNotifications(await readHistory());
+  }, []);
+
+  const handlePullRefresh = useCallback(async () => {
+    setRefreshing(true);
+    await refreshHistory();
+    await checkAndroidPermission();
+    setRefreshing(false);
+  }, [refreshHistory, checkAndroidPermission]);
 
   // Load configuration and notification feed history
-  const loadAppData = async () => {
+  const loadAppData = useCallback(async () => {
     try {
-      const storedEnabled = await AsyncStorage.getItem('@jarvis_notifications_enabled');
-      const storedUserId = await AsyncStorage.getItem('@jarvis_user_id');
-      const storedHistory = await AsyncStorage.getItem('@jarvis_notification_history');
+      const storedEnabled = await AsyncStorage.getItem(ENABLED_KEY);
+      const storedUserId = await AsyncStorage.getItem(USER_ID_KEY);
 
       if (storedEnabled !== null) {
         setEnabled(storedEnabled === 'true');
@@ -170,42 +181,31 @@ export default function App() {
         setUserId(storedUserId);
         setTempUserId(storedUserId);
       }
-      if (storedHistory !== null) {
-        setNotifications(JSON.parse(storedHistory));
-      }
+      await refreshHistory();
     } catch (e) {
       console.warn('Error loading app data:', e);
     }
-  };
+  }, [refreshHistory]);
 
-  // Initial setup and event listeners
+  // Initial setup and foreground listener. Mounts once — a re-subscribing effect
+  // would tear down and rebuild the listener on every app state change.
   useEffect(() => {
     loadAppData();
     checkAndroidPermission();
 
-    // Recheck permission when app returns to foreground (after going to system settings)
+    const prevState = { current: AppState.currentState };
+
     const handleAppStateChange = async (nextAppState) => {
-      if (appState.match(/inactive|background/) && nextAppState === 'active') {
+      if (/inactive|background/.test(prevState.current) && nextAppState === 'active') {
         await checkAndroidPermission();
+        await refreshHistory();
       }
-      setAppState(nextAppState);
+      prevState.current = nextAppState;
     };
 
     const appStateSubscription = AppState.addEventListener('change', handleAppStateChange);
-
-    // Listen to real-time notifications received via Headless JS (foreground dispatch)
-    const eventSubscription = DeviceEventEmitter.addListener('NotificationReceived', (payload) => {
-      setNotifications((prev) => {
-        const updated = [payload, ...prev];
-        return updated.slice(0, 50);
-      });
-    });
-
-    return () => {
-      appStateSubscription.remove();
-      eventSubscription.remove();
-    };
-  }, [appState]);
+    return () => appStateSubscription.remove();
+  }, [loadAppData, checkAndroidPermission, refreshHistory]);
 
   // Pulsing animated circles trigger
   useEffect(() => {
@@ -261,16 +261,16 @@ export default function App() {
   const handleSaveUserId = async () => {
     const cleanId = tempUserId.trim();
     if (!cleanId) {
-      alert('Please enter a valid User ID.');
+      Alert.alert('Invalid User ID', 'Please enter a valid User ID.');
       return;
     }
     try {
-      await AsyncStorage.setItem('@jarvis_user_id', cleanId);
+      await AsyncStorage.setItem(USER_ID_KEY, cleanId);
       setUserId(cleanId);
       setShowUserIdModal(false);
-      
+
       // Auto-toggle active listening once User ID is configured
-      await AsyncStorage.setItem('@jarvis_notifications_enabled', 'true');
+      await AsyncStorage.setItem(ENABLED_KEY, 'true');
       setEnabled(true);
 
       // On Android, prompt permissions if not granted
@@ -281,7 +281,7 @@ export default function App() {
         }
       }
     } catch (e) {
-      alert('Failed to save User ID.');
+      Alert.alert('Error', 'Failed to save User ID.');
     }
   };
 
@@ -294,9 +294,9 @@ export default function App() {
         setShowUserIdModal(true);
         return;
       }
-      
+
       // Enable service
-      await AsyncStorage.setItem('@jarvis_notifications_enabled', 'true');
+      await AsyncStorage.setItem(ENABLED_KEY, 'true');
       setEnabled(true);
 
       if (isAndroid) {
@@ -307,7 +307,7 @@ export default function App() {
       }
     } else {
       // Disable service
-      await AsyncStorage.setItem('@jarvis_notifications_enabled', 'false');
+      await AsyncStorage.setItem(ENABLED_KEY, 'false');
       setEnabled(false);
     }
   };
@@ -315,64 +315,42 @@ export default function App() {
   // Simulated notification (for iOS or Expo Go testing)
   const handleSimulateNotification = async () => {
     if (!userId) {
-      alert('Please configure a Jarvis User ID in Settings first.');
+      Alert.alert('User ID Required', 'Please configure a Jarvis User ID in Settings first.');
       return;
     }
 
-    const payload = {
-      userId: userId,
+    setSimulating(true);
+
+    const result = await saveAndForward({
+      userId,
       app: mockApp.trim() || 'WhatsApp',
       title: mockTitle.trim() || 'System Notification',
       text: mockText.trim() || 'This is a test notification message.',
-      timestamp: Date.now()
-    };
+      timestamp: Date.now(),
+    });
 
-    setSimulating(true);
+    await refreshHistory();
+    setSimulating(false);
 
-    try {
-      // 1. Cache to local AsyncStorage
-      const historyStr = await AsyncStorage.getItem('@jarvis_notification_history');
-      let history = [];
-      if (historyStr) {
-        history = JSON.parse(historyStr);
-      }
-      history.unshift(payload);
-      if (history.length > 50) {
-        history = history.slice(0, 50);
-      }
-      await AsyncStorage.setItem('@jarvis_notification_history', JSON.stringify(history));
-      
-      // 2. Update state to reflect immediately
-      setNotifications(history);
-
-      // 3. Post to Vercel API
-      const response = await fetch('https://jarvis-web-rust.vercel.app/api/notifications', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-      });
-
-      if (response.ok) {
-        alert('Simulation Success!\nNotification saved to Local Log and transmitted to Jarvis Vercel API.');
-      } else {
-        alert(`Cached locally, but the Vercel API returned status: ${response.status}`);
-      }
-    } catch (err) {
-      alert(`Cached locally, but API post failed: ${err.message}`);
-    } finally {
-      setSimulating(false);
+    if (result.duplicate) {
+      Alert.alert('Skipped', 'An identical notification was logged moments ago.');
+    } else if (result.synced) {
+      Alert.alert('Simulation Success', 'Notification saved locally and transmitted to the Jarvis API.');
+    } else if (result.error) {
+      Alert.alert('Partial Success', `Cached locally, but the API post failed: ${result.error}`);
+    } else {
+      Alert.alert('Partial Success', `Cached locally, but the API returned status ${result.status}.`);
     }
   };
 
   // Clear feed history
   const handleClearHistory = async () => {
     try {
-      await AsyncStorage.removeItem('@jarvis_notification_history');
+      await AsyncStorage.removeItem(HISTORY_KEY);
       setNotifications([]);
+      setExpandedKey(null);
     } catch (e) {
-      alert('Failed to clear history.');
+      Alert.alert('Error', 'Failed to clear history.');
     }
   };
 
@@ -382,20 +360,200 @@ export default function App() {
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   };
 
+  // Older records were stored without an `app` field; fall back rather than crash the list.
+  const formatAppName = (app) => {
+    if (typeof app !== 'string' || !app.trim()) return 'UNKNOWN';
+    const trimmed = app.trim();
+    return (trimmed.includes('.') ? trimmed.split('.').pop() : trimmed).toUpperCase();
+  };
+
   // Global fonts loaded checker - fallbacks to System fonts if still loading
   const fontDisplay = fontsLoaded ? 'Syne-ExtraBold' : 'System';
   const fontBold = fontsLoaded ? 'PlusJakarta-Bold' : 'System';
   const fontSemiBold = fontsLoaded ? 'PlusJakarta-SemiBold' : 'System';
   const fontRegular = fontsLoaded ? 'PlusJakarta-Regular' : 'System';
 
+  // Feed header: everything above the notification list, hosted by the FlatList
+  const feedHeader = (
+    <>
+      {/* SUBTITLE */}
+      <View style={styles.titleContainer}>
+        <View style={styles.taglineBadge}>
+          <Activity size={11} color="#dc2626" style={styles.activityIcon} />
+          <Text style={[styles.taglineText, { fontFamily: fontBold }]}>CONTEXT LISTENING ENGINE</Text>
+        </View>
+        <Text style={[styles.mainTitle, { fontFamily: fontDisplay }]}>
+          COGNITIVE INTERCEPT
+        </Text>
+        <Text style={[styles.mainDescription, { fontFamily: fontRegular }]}>
+          Jarvis reads incoming notification events from your device, buffers logs locally, and syncs vector cues to your active web profile.
+        </Text>
+      </View>
+
+      {/* PULSING ANIMATED CORE — tapping it toggles the service */}
+      <View style={styles.animationSection}>
+        <TouchableOpacity
+          style={styles.coreWrapper}
+          onPress={() => handleToggleService(!enabled)}
+          activeOpacity={0.85}
+          accessibilityRole="switch"
+          accessibilityState={{ checked: enabled }}
+          accessibilityLabel={enabled ? 'Jarvis is listening. Tap to stop.' : 'Jarvis is on standby. Tap to start listening.'}
+        >
+          {/* Ripple Circles */}
+          <Animated.View
+            style={[styles.rippleCircle, { transform: [{ scale: scale1 }], opacity: opacity1 }]}
+            pointerEvents="none"
+          />
+          <Animated.View
+            style={[styles.rippleCircle, { transform: [{ scale: scale2 }], opacity: opacity2 }]}
+            pointerEvents="none"
+          />
+
+          {/* Center Core Circle */}
+          <View style={[styles.centerCore, enabled ? styles.centerCoreActive : styles.centerCoreInactive]}>
+            <JarvisCircleLogo size={42} glow={enabled} darkColor="#ffffff" coreColor={enabled ? '#ffffff' : '#e4e4e7'} />
+          </View>
+        </TouchableOpacity>
+
+        {/* Active listening status details */}
+        <View style={styles.statusBadgeContainer}>
+          <View style={[styles.statusIndicatorDot, enabled ? styles.statusDotActive : styles.statusDotInactive]} />
+          <Text style={[styles.statusText, { fontFamily: fontBold }]}>
+            {enabled ? 'ACTIVE & LISTENING' : 'MONITORING STANDBY'}
+          </Text>
+        </View>
+        <Text style={[styles.coreHint, { fontFamily: fontRegular }]}>
+          {enabled ? 'Tap the core to stop listening' : 'Tap the core to start listening'}
+        </Text>
+
+        {/* Android Permission Warning Banner */}
+        {enabled && isAndroid && !isPermissionGranted && (
+          <TouchableOpacity
+            style={styles.warningBanner}
+            onPress={requestAndroidPermission}
+            activeOpacity={0.9}
+          >
+            <AlertCircle size={16} color="#dc2626" style={{ marginRight: 8 }} />
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.warningTextTitle, { fontFamily: fontBold }]}>Permission Required</Text>
+              <Text style={[styles.warningTextDesc, { fontFamily: fontRegular }]}>
+                Jarvis is enabled, but notification access is blocked by the system. Tap here to enable it.
+              </Text>
+            </View>
+            <ChevronRight size={18} color="#dc2626" />
+          </TouchableOpacity>
+        )}
+
+        {/* User ID Config Summary */}
+        {userId ? (
+          <View style={styles.userIdCard}>
+            <Lock size={13} color="#71717a" style={{ marginRight: 6 }} />
+            <Text style={[styles.userIdText, { fontFamily: fontRegular }]}>
+              Forwarding to user: <Text style={{ fontFamily: fontBold }}>{userId}</Text>
+            </Text>
+          </View>
+        ) : (
+          <TouchableOpacity
+            style={[styles.userIdCardWarning, { borderStyle: 'dashed' }]}
+            onPress={() => setShowUserIdModal(true)}
+          >
+            <AlertCircle size={14} color="#dc2626" style={{ marginRight: 6 }} />
+            <Text style={[styles.userIdTextWarning, { fontFamily: fontBold }]}>
+              Tap to enter Jarvis User ID
+            </Text>
+          </TouchableOpacity>
+        )}
+      </View>
+
+      {/* LOG SECTION */}
+      <View style={styles.logHeader}>
+        <View style={styles.logHeaderTitleContainer}>
+          <Database size={16} color="#120c0c" style={{ marginRight: 6 }} />
+          <Text style={[styles.logSectionTitle, { fontFamily: fontDisplay }]}>LOCAL STREAM LOGS</Text>
+        </View>
+        {notifications.length > 0 && (
+          <TouchableOpacity style={styles.clearButton} onPress={handleClearHistory} activeOpacity={0.8}>
+            <Trash2 size={14} color="#f43f5e" style={{ marginRight: 4 }} />
+            <Text style={[styles.clearButtonText, { fontFamily: fontBold }]}>CLEAR</Text>
+          </TouchableOpacity>
+        )}
+      </View>
+    </>
+  );
+
+  // Feed footer: privacy links and copyright
+  const feedFooter = (
+    <>
+      <View style={styles.footerLinks}>
+        <TouchableOpacity onPress={() => setShowPrivacy(true)} style={styles.footerLinkItem}>
+          <Shield size={13} color="#71717a" style={{ marginRight: 4 }} />
+          <Text style={[styles.footerLinkText, { fontFamily: fontRegular }]}>Privacy Policy</Text>
+        </TouchableOpacity>
+        <Text style={styles.footerDivider}>•</Text>
+        <TouchableOpacity onPress={() => setShowTerms(true)} style={styles.footerLinkItem}>
+          <FileText size={13} color="#71717a" style={{ marginRight: 4 }} />
+          <Text style={[styles.footerLinkText, { fontFamily: fontRegular }]}>Terms of Service</Text>
+        </TouchableOpacity>
+      </View>
+      <Text style={[styles.copyrightText, { fontFamily: fontRegular }]}>Jarvis OS © 2026. All rights reserved.</Text>
+    </>
+  );
+
+  const emptyFeed = (
+    <View style={styles.emptyFeed}>
+      <Database size={32} color="#d4d4d8" style={{ marginBottom: 12 }} />
+      <Text style={[styles.emptyFeedTitle, { fontFamily: fontBold }]}>Buffer is Empty</Text>
+      <Text style={[styles.emptyFeedSub, { fontFamily: fontRegular }]}>
+        {enabled
+          ? 'Listening... Incoming notifications will display here.'
+          : 'Service is off. Tap the core above to start listening.'}
+      </Text>
+    </View>
+  );
+
+  const renderNotification = ({ item }) => {
+    const key = `${item.timestamp}-${item.title}`;
+    const isExpanded = expandedKey === key;
+
+    return (
+      <TouchableOpacity
+        style={styles.notificationCard}
+        onPress={() => setExpandedKey(isExpanded ? null : key)}
+        activeOpacity={0.9}
+      >
+        <View style={styles.cardHeader}>
+          <View style={styles.appBadge}>
+            <Text style={[styles.appBadgeText, { fontFamily: fontBold }]}>
+              {formatAppName(item.app)}
+            </Text>
+          </View>
+          <View style={styles.cardHeaderRight}>
+            <View style={[styles.syncDot, item.synced ? styles.syncDotOk : styles.syncDotPending]} />
+            <Text style={[styles.syncLabel, { fontFamily: fontRegular }]}>
+              {item.synced ? 'Synced' : 'Not synced'}
+            </Text>
+            <Text style={[styles.cardTime, { fontFamily: fontRegular }]}>
+              {formatTime(item.timestamp)}
+            </Text>
+          </View>
+        </View>
+        <Text style={[styles.cardTitleText, { fontFamily: fontBold }]}>
+          {item.title || 'No Title'}
+        </Text>
+        <Text
+          style={[styles.cardBodyText, { fontFamily: fontRegular }]}
+          numberOfLines={isExpanded ? undefined : 2}
+        >
+          {item.text || 'No message content.'}
+        </Text>
+      </TouchableOpacity>
+    );
+  };
+
   return (
     <SafeAreaView style={styles.container}>
       <StatusBar style="dark" backgroundColor="#FAF8F8" />
-      
-      {/* Background radial glowing shapes */}
-      <View style={styles.glowOverlay1} pointerEvents="none" />
-      <View style={styles.glowOverlay2} pointerEvents="none" />
-      <View style={styles.glowOverlay3} pointerEvents="none" />
 
       {/* HEADER SECTION */}
       <View style={styles.header}>
@@ -415,163 +573,19 @@ export default function App() {
         </TouchableOpacity>
       </View>
 
-      <ScrollView contentContainerStyle={styles.scrollContainer} showsVerticalScrollIndicator={false}>
-        
-        {/* SUBTITLE */}
-        <View style={styles.titleContainer}>
-          <View style={styles.taglineBadge}>
-            <Activity size={10} color="#dc2626" style={styles.activityIcon} />
-            <Text style={[styles.taglineText, { fontFamily: fontBold }]}>CONTEXT LISTENING ENGINE</Text>
-          </View>
-          <Text style={[styles.mainTitle, { fontFamily: fontDisplay }]}>
-            COGNITIVE INTERCEPT
-          </Text>
-          <Text style={[styles.mainDescription, { fontFamily: fontRegular }]}>
-            Jarvis reads incoming notification events from your device, buffers logs locally, and syncs vector cues to your active web profile.
-          </Text>
-        </View>
-
-        {/* PULSING ANIMATED CORE */}
-        <View style={styles.animationSection}>
-          <View style={styles.coreWrapper}>
-            {/* Ripple Circles */}
-            <Animated.View
-              style={[
-                styles.rippleCircle,
-                {
-                  transform: [{ scale: scale1 }],
-                  opacity: opacity1,
-                },
-              ]}
-            />
-            <Animated.View
-              style={[
-                styles.rippleCircle,
-                {
-                  transform: [{ scale: scale2 }],
-                  opacity: opacity2,
-                },
-              ]}
-            />
-            
-            {/* Center Core Circle */}
-            <View style={[styles.centerCore, enabled ? styles.centerCoreActive : styles.centerCoreInactive]}>
-              <JarvisCircleLogo size={42} glow={enabled} darkColor="#ffffff" coreColor={enabled ? "#ffffff" : "#e4e4e7"} />
-            </View>
-          </View>
-
-          {/* Active listening status details */}
-          <View style={styles.statusBadgeContainer}>
-            <View style={[styles.statusIndicatorDot, enabled ? styles.statusDotActive : styles.statusDotInactive]} />
-            <Text style={[styles.statusText, { fontFamily: fontBold }]}>
-              {enabled ? 'ACTIVE & LISTENING' : 'MONITORING STANDBY'}
-            </Text>
-          </View>
-
-          {/* Android Permission Warning Banner */}
-          {enabled && isAndroid && !isPermissionGranted && (
-            <TouchableOpacity 
-              style={styles.warningBanner} 
-              onPress={requestAndroidPermission}
-              activeOpacity={0.9}
-            >
-              <AlertCircle size={16} color="#dc2626" style={{ marginRight: 8 }} />
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.warningTextTitle, { fontFamily: fontBold }]}>Permission Required</Text>
-                <Text style={[styles.warningTextDesc, { fontFamily: fontRegular }]}>
-                  Jarvis is enabled, but notification access is blocked by the system. Tap here to enable it.
-                </Text>
-              </View>
-              <ChevronRight size={18} color="#dc2626" />
-            </TouchableOpacity>
-          )}
-
-          {/* User ID Config Summary */}
-          {userId ? (
-            <View style={styles.userIdCard}>
-              <Lock size={12} color="#71717a" style={{ marginRight: 6 }} />
-              <Text style={[styles.userIdText, { fontFamily: fontRegular }]}>
-                Forwarding to user: <Text style={{ fontFamily: fontBold }}>{userId}</Text>
-              </Text>
-            </View>
-          ) : (
-            <TouchableOpacity 
-              style={[styles.userIdCardWarning, { borderStyle: 'dashed' }]}
-              onPress={() => setShowUserIdModal(true)}
-            >
-              <AlertCircle size={14} color="#dc2626" style={{ marginRight: 6 }} />
-              <Text style={[styles.userIdTextWarning, { fontFamily: fontBold }]}>
-                Tap to enter Jarvis User ID
-              </Text>
-            </TouchableOpacity>
-          )}
-        </View>
-
-        {/* LOG SECTION */}
-        <View style={styles.logHeader}>
-          <View style={styles.logHeaderTitleContainer}>
-            <Database size={16} color="#120c0c" style={{ marginRight: 6 }} />
-            <Text style={[styles.logSectionTitle, { fontFamily: fontDisplay }]}>LOCAL STREAM LOGS</Text>
-          </View>
-          {notifications.length > 0 && (
-            <TouchableOpacity style={styles.clearButton} onPress={handleClearHistory} activeOpacity={0.8}>
-              <Trash2 size={14} color="#f43f5e" style={{ marginRight: 4 }} />
-              <Text style={[styles.clearButtonText, { fontFamily: fontBold }]}>CLEAR</Text>
-            </TouchableOpacity>
-          )}
-        </View>
-
-        {/* NOTIFICATIONS LIST FEED */}
-        {notifications.length > 0 ? (
-          <View style={styles.feedContainer}>
-            {notifications.map((item, index) => (
-              <View key={index} style={styles.notificationCard}>
-                <View style={styles.cardHeader}>
-                  <View style={styles.appBadge}>
-                    <Text style={[styles.appBadgeText, { fontFamily: fontBold }]}>
-                      {item.app.includes('.') ? item.app.split('.').pop().toUpperCase() : item.app.toUpperCase()}
-                    </Text>
-                  </View>
-                  <Text style={[styles.cardTime, { fontFamily: fontRegular }]}>
-                    {formatTime(item.timestamp)}
-                  </Text>
-                </View>
-                <Text style={[styles.cardTitleText, { fontFamily: fontBold }]}>
-                  {item.title || 'No Title'}
-                </Text>
-                <Text style={[styles.cardBodyText, { fontFamily: fontRegular }]} numberOfLines={2}>
-                  {item.text || 'No message content.'}
-                </Text>
-              </View>
-            ))}
-          </View>
-        ) : (
-          <View style={styles.emptyFeed}>
-            <Database size={32} color="#d4d4d8" style={{ marginBottom: 12 }} />
-            <Text style={[styles.emptyFeedTitle, { fontFamily: fontBold }]}>Buffer is Empty</Text>
-            <Text style={[styles.emptyFeedSub, { fontFamily: fontRegular }]}>
-              {enabled 
-                ? 'Listening... Incoming notifications will display here.' 
-                : 'Service is turned off. Toggle it in Settings.'}
-            </Text>
-          </View>
-        )}
-
-        {/* FOOTER PRIVACY SECTIONS */}
-        <View style={styles.footerLinks}>
-          <TouchableOpacity onPress={() => setShowPrivacy(true)} style={styles.footerLinkItem}>
-            <Shield size={12} color="#71717a" style={{ marginRight: 4 }} />
-            <Text style={[styles.footerLinkText, { fontFamily: fontRegular }]}>Privacy Policy</Text>
-          </TouchableOpacity>
-          <Text style={styles.footerDivider}>•</Text>
-          <TouchableOpacity onPress={() => setShowTerms(true)} style={styles.footerLinkItem}>
-            <FileText size={12} color="#71717a" style={{ marginRight: 4 }} />
-            <Text style={[styles.footerLinkText, { fontFamily: fontRegular }]}>Terms of Service</Text>
-          </TouchableOpacity>
-        </View>
-        <Text style={[styles.copyrightText, { fontFamily: fontRegular }]}>Jarvis OS © 2026. All rights reserved.</Text>
-
-      </ScrollView>
+      <FlatList
+        data={notifications}
+        renderItem={renderNotification}
+        keyExtractor={(item, index) => `${item.timestamp}-${index}`}
+        contentContainerStyle={styles.scrollContainer}
+        showsVerticalScrollIndicator={false}
+        ListHeaderComponent={feedHeader}
+        ListEmptyComponent={emptyFeed}
+        ListFooterComponent={feedFooter}
+        refreshControl={
+          <RefreshControl refreshing={refreshing} onRefresh={handlePullRefresh} tintColor="#dc2626" colors={['#dc2626']} />
+        }
+      />
 
       {/* 1. SETTINGS DRAWER OVERLAY */}
       <Modal
@@ -643,14 +657,15 @@ export default function App() {
                 ) : null}
               </View>
 
-              {/* DEVELOPER SIMULATOR SECTION */}
+              {/* DEVELOPER SIMULATOR SECTION — development builds only */}
+              {__DEV__ && (
               <View style={styles.simulatorSection}>
                 <View style={styles.simulatorHeader}>
                   <Sparkles size={14} color="#dc2626" style={{ marginRight: 6 }} />
-                  <Text style={[styles.settingSectionHeader, { fontFamily: fontBold }]}>NOTIFICATION EMULATOR (EXPO GO)</Text>
+                  <Text style={[styles.settingSectionHeader, { fontFamily: fontBold }]}>NOTIFICATION EMULATOR (DEV)</Text>
                 </View>
                 <Text style={[styles.settingSubtext, { fontFamily: fontRegular, marginBottom: 12 }]}>
-                  Use this simulator to test transmission and database caching without compiling a native Android package.
+                  Use this simulator to test transmission and database caching without triggering a real device notification.
                 </Text>
 
                 <Text style={[styles.inputLabel, { fontFamily: fontBold }]}>APP PACKAGE OR NAME</Text>
@@ -698,6 +713,7 @@ export default function App() {
                   )}
                 </TouchableOpacity>
               </View>
+              )}
 
               {/* NATIVE SETTINGS NAVIGATION FOR PERMISSIONS */}
               {isAndroid && (
@@ -885,37 +901,6 @@ const styles = StyleSheet.create({
     paddingTop: Platform.OS === 'android' ? RNStatusBar.currentHeight : 0,
   },
   
-  // Custom glowing gradients using soft circles
-  glowOverlay1: {
-    position: 'absolute',
-    top: -100,
-    right: -100,
-    width: 280,
-    height: 280,
-    borderRadius: 140,
-    backgroundColor: 'rgba(254, 226, 226, 0.45)', // rose-100/45
-    transform: [{ scale: 1.5 }],
-  },
-  glowOverlay2: {
-    position: 'absolute',
-    bottom: -150,
-    left: -150,
-    width: 300,
-    height: 300,
-    borderRadius: 150,
-    backgroundColor: 'rgba(254, 244, 244, 0.35)', // red-50/35
-    transform: [{ scale: 1.2 }],
-  },
-  glowOverlay3: {
-    position: 'absolute',
-    top: '30%',
-    left: '10%',
-    width: 250,
-    height: 250,
-    borderRadius: 125,
-    backgroundColor: 'rgba(244, 63, 94, 0.03)', // rose-500/3%
-  },
-
   header: {
     height: 60,
     flexDirection: 'row',
@@ -976,7 +961,7 @@ const styles = StyleSheet.create({
     marginRight: 5,
   },
   taglineText: {
-    fontSize: 9,
+    fontSize: 11,
     color: '#b91c1c', // red-700
     fontWeight: 'bold',
     letterSpacing: 1.2,
@@ -989,7 +974,7 @@ const styles = StyleSheet.create({
     letterSpacing: -0.5,
   },
   mainDescription: {
-    fontSize: 13,
+    fontSize: 14,
     color: '#71717a',
     textAlign: 'center',
     lineHeight: 18,
@@ -1060,11 +1045,17 @@ const styles = StyleSheet.create({
     backgroundColor: '#a1a1aa', // gray
   },
   statusText: {
-    fontSize: 10,
+    fontSize: 11,
     color: '#120c0c',
     letterSpacing: 0.5,
   },
-  
+  coreHint: {
+    fontSize: 11,
+    color: '#a1a1aa',
+    marginTop: 8,
+  },
+
+
   warningBanner: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1077,14 +1068,14 @@ const styles = StyleSheet.create({
     width: '100%',
   },
   warningTextTitle: {
-    fontSize: 12,
+    fontSize: 13,
     color: '#e11d48', // rose-600
     fontWeight: 'bold',
   },
   warningTextDesc: {
-    fontSize: 11,
-    color: '#f43f5e', // rose-500
-    lineHeight: 14,
+    fontSize: 12,
+    color: '#e11d48', // rose-600, contrast-safe on rose-50
+    lineHeight: 16,
     marginTop: 2,
   },
 
@@ -1109,11 +1100,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
   },
   userIdText: {
-    fontSize: 11,
+    fontSize: 12,
     color: '#52525b',
   },
   userIdTextWarning: {
-    fontSize: 11,
+    fontSize: 12,
     color: '#c53030',
   },
 
@@ -1130,7 +1121,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   logSectionTitle: {
-    fontSize: 13,
+    fontSize: 14,
     color: '#120c0c',
     fontWeight: 'bold',
     letterSpacing: 0.5,
@@ -1144,14 +1135,11 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   clearButtonText: {
-    fontSize: 9,
-    color: '#f43f5e',
+    fontSize: 11,
+    color: '#e11d48',
     fontWeight: 'bold',
   },
 
-  feedContainer: {
-    width: '100%',
-  },
   notificationCard: {
     backgroundColor: '#ffffff',
     borderRadius: 16,
@@ -1178,25 +1166,46 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
   },
   appBadgeText: {
-    fontSize: 8,
+    fontSize: 11,
     color: '#52525b',
     fontWeight: 'bold',
     letterSpacing: 0.3,
   },
+  cardHeaderRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  syncDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    marginRight: 5,
+  },
+  syncDotOk: {
+    backgroundColor: '#16a34a',
+  },
+  syncDotPending: {
+    backgroundColor: '#f59e0b',
+  },
+  syncLabel: {
+    fontSize: 11,
+    color: '#71717a',
+    marginRight: 10,
+  },
   cardTime: {
-    fontSize: 10,
+    fontSize: 11,
     color: '#a1a1aa',
   },
   cardTitleText: {
-    fontSize: 14,
+    fontSize: 15,
     color: '#120c0c',
     fontWeight: '700',
     marginBottom: 2,
   },
   cardBodyText: {
-    fontSize: 12,
+    fontSize: 13,
     color: '#52525b',
-    lineHeight: 16,
+    lineHeight: 18,
   },
 
   emptyFeed: {
@@ -1210,13 +1219,13 @@ const styles = StyleSheet.create({
     borderColor: '#d4d4d8',
   },
   emptyFeedTitle: {
-    fontSize: 13,
+    fontSize: 14,
     color: '#52525b',
     fontWeight: 'bold',
   },
   emptyFeedSub: {
-    fontSize: 11,
-    color: '#a1a1aa',
+    fontSize: 12,
+    color: '#71717a',
     textAlign: 'center',
     marginTop: 4,
     paddingHorizontal: 24,
@@ -1235,16 +1244,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   footerLinkText: {
-    fontSize: 11,
+    fontSize: 12,
     color: '#71717a',
   },
   footerDivider: {
     marginHorizontal: 12,
     color: '#d4d4d8',
-    fontSize: 8,
+    fontSize: 11,
   },
   copyrightText: {
-    fontSize: 10,
+    fontSize: 11,
     color: '#a1a1aa',
     textAlign: 'center',
   },
@@ -1309,9 +1318,9 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   settingSubtext: {
-    fontSize: 11,
+    fontSize: 12,
     color: '#71717a',
-    lineHeight: 14,
+    lineHeight: 16,
     marginTop: 2,
   },
 
@@ -1324,7 +1333,7 @@ const styles = StyleSheet.create({
     marginTop: 12,
   },
   settingSectionHeader: {
-    fontSize: 10,
+    fontSize: 11,
     color: '#52525b',
     fontWeight: 'bold',
     letterSpacing: 0.8,
@@ -1356,7 +1365,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   saveUserIdBtnText: {
-    fontSize: 11,
+    fontSize: 12,
     color: '#ffffff',
     fontWeight: 'bold',
   },
@@ -1366,7 +1375,7 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
   userIdActiveText: {
-    fontSize: 11,
+    fontSize: 12,
     color: '#52525b',
   },
 
@@ -1385,7 +1394,7 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   inputLabel: {
-    fontSize: 8,
+    fontSize: 11,
     color: '#71717a',
     fontWeight: 'bold',
     letterSpacing: 0.5,
@@ -1421,7 +1430,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#fca5a5',
   },
   simulateBtnText: {
-    fontSize: 11,
+    fontSize: 12,
     color: '#ffffff',
     fontWeight: 'bold',
     marginRight: 6,
@@ -1444,11 +1453,11 @@ const styles = StyleSheet.create({
     marginTop: 6,
   },
   systemAccessBtnText: {
-    fontSize: 12,
+    fontSize: 13,
     color: '#120c0c',
   },
   permissionStatusLabel: {
-    fontSize: 11,
+    fontSize: 12,
     marginRight: 2,
   },
 
@@ -1467,15 +1476,15 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   guideTitle: {
-    fontSize: 12,
+    fontSize: 13,
     color: '#b91c1c',
     fontWeight: 'bold',
     marginBottom: 4,
   },
   guideText: {
-    fontSize: 11,
+    fontSize: 12,
     color: '#7f1d1d',
-    lineHeight: 15,
+    lineHeight: 17,
   },
 
   // SMALL DIALOG POPUP (USER ID PROMPT)
@@ -1504,9 +1513,9 @@ const styles = StyleSheet.create({
     color: '#120c0c',
   },
   dialogDesc: {
-    fontSize: 12,
+    fontSize: 13,
     color: '#71717a',
-    lineHeight: 16,
+    lineHeight: 18,
     marginBottom: 16,
   },
   dialogInput: {
@@ -1530,7 +1539,7 @@ const styles = StyleSheet.create({
     marginRight: 8,
   },
   dialogCancelText: {
-    fontSize: 12,
+    fontSize: 13,
     color: '#71717a',
   },
   dialogSaveBtn: {
@@ -1540,7 +1549,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
   },
   dialogSaveText: {
-    fontSize: 12,
+    fontSize: 13,
     color: '#ffffff',
     fontWeight: 'bold',
   },
@@ -1550,23 +1559,23 @@ const styles = StyleSheet.create({
     backgroundColor: '#ffffff',
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
-    height: '60%',
+    maxHeight: '80%',
     paddingBottom: Platform.OS === 'ios' ? 24 : 12,
   },
   termsScroll: {
     padding: 24,
   },
   termsHeading: {
-    fontSize: 14,
+    fontSize: 15,
     color: '#120c0c',
     fontWeight: 'bold',
     marginTop: 16,
     marginBottom: 6,
   },
   termsParagraph: {
-    fontSize: 12,
+    fontSize: 13,
     color: '#52525b',
-    lineHeight: 18,
+    lineHeight: 20,
     marginBottom: 12,
   }
 });

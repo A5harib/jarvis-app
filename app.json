@@ -12,8 +12,10 @@
     },
     "android": {
       "package": "com.jarvis.notifications",
+      "versionCode": 1,
       "permissions": [
-        "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+        "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE",
+        "android.permission.INTERNET"
       ],
       "adaptiveIcon": {
         "backgroundColor": "#FAF8F8",
